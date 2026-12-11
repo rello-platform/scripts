@@ -4,6 +4,16 @@ Versions before 0.19.0 are recorded in their tag messages and commit subjects
 (`git log --format='%h %s' v0.4.0..v0.18.0`); this file starts with the first
 fix pass whose defects were catalogued by ledger id.
 
+## v0.21.0 — 2026-12-11 — `db-apply-sql` never runs a `DO-NOT-RUN` file (Platform KA 3492)
+
+`db-apply-sql` only.
+
+- **A file whose name contains `DO-NOT-RUN` (any case) is skipped, never applied.** PathfinderPro kept two Kelly-gated drops in `prisma/sql/` (`050-DO-NOT-RUN-drop-failedsignal…`, `060-DO-NOT-RUN-drop-agent-settings-closing-columns…`). The bulk re-apply every seat runs after `prisma db push` (and that PFP's pre-push hook names as the restore command) ran both: on 2026-11-16 it dropped the six `agent_settings` closing columns on a Neon test branch and a local DB (`DISCOVERED-PFP-APPLY-SQL-RUNS-DO-NOT-RUN-DROPS-261116`). Production was never hit (6 of 6 columns present, PFP GATEWAY KA read 2026-11-16).
+- Each skipped file prints one line, `SKIPPED <file> — DO-NOT-RUN in the name: a staged file, never bulk-applied (apply it alone, on its own go).`
+- The summary counts applied and skipped apart: `OK: applied N file(s) from <dir>; skipped M DO-NOT-RUN file(s).` (was `OK: applied <all files>` — it said "applied" for every file in the folder). No consumer parses that line (searched at each consumer's origin/main 2026-12-11).
+- Fail-fast is unchanged.
+- Tests 13b–13d drive the CLI with a stub `npx` first on PATH that records each file `prisma db execute` would run: the mix fixture (three spellings + a content-only control) executes only `001` and `005`; a folder of only staged files executes nothing; a failing execute still stops the loop. With the filter removed, 4 of them fail (red), restored by bytes (md5 `89460d35…`).
+
 ## v0.20.2 — 2026-09-17 — `check-stale-pins`: the header now matches the code on aged-in-place majors (A-02)
 
 `check-stale-pins` only. No consumer is bumped by this release.

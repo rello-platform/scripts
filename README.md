@@ -164,12 +164,14 @@ Exit codes:
 
 Applies every `prisma/sql/*.sql` file in glob (filename-sorted) order via `npx prisma db execute --file <f> --schema <schema>`. Fail-fast: any non-zero exit aborts the loop immediately.
 
+**Never applies a file whose name contains `DO-NOT-RUN` (any case)** (v0.21.0). Such a file is a staged, gated statement (a drop, a one-time data write); the bulk re-apply after every `prisma db push` must not run it. Each one prints `SKIPPED <file> — DO-NOT-RUN in the name …`, and the summary counts them apart: `OK: applied N file(s) from <dir>; skipped M DO-NOT-RUN file(s).` Apply a staged file by hand, alone, on its own go. Better still, keep staged files out of `prisma/sql/` altogether (for example `prisma/sql-staged/`), where the glob cannot reach them; the name filter is the backstop for a file that lands in the folder anyway.
+
 Optional positional args:
 - `$1` schema path (default: `prisma/schema.prisma`)
 - `$2` sql directory (default: `prisma/sql`)
 
 Exit codes:
-- `0` — all files applied successfully, OR sql directory exists but is empty
+- `0` — every file not named DO-NOT-RUN applied successfully (including none), OR sql directory exists but is empty
 - `1` — any `prisma db execute` invocation returned non-zero (propagated immediately)
 - `2` — schema file not found OR sql directory not found
 

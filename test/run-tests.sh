@@ -33,6 +33,8 @@
 #     - missing schema arg              → exit 2
 #     - missing sql-dir arg             → exit 2
 #     - empty sql/                      → exit 0 + friendly empty message
+#     - DO-NOT-RUN in a file name (any case) → never executed, one SKIPPED
+#       line each, summary counts applied and skipped apart (stub npx)
 #
 # (db-apply-sql happy path requires a live Postgres — exercised in consumer
 # Wave 1 cutover, not in this synthetic harness.)
@@ -362,6 +364,103 @@ PRISMA
     PASS=$((PASS + 1))
   else
     printf '  FAIL  empty sql dir missing friendly message; got: %s\n' "$empty_msg"
+    FAIL=$((FAIL + 1))
+  fi
+
+  # 13b. DO-NOT-RUN files are never applied (Platform KA 3492). A stub `npx`
+  # first on PATH records every file `prisma db execute` would have run, so the
+  # skip is proved without a live Postgres: the stub log is the ground truth for
+  # "applied", the CLI output for the SKIPPED lines and the summary counts.
+  local stubbin="$TMP/db-stub-bin"
+  mkdir -p "$stubbin"
+  cat > "$stubbin/npx" <<'STUB'
+#!/usr/bin/env bash
+# args: prisma db execute --file <f> --schema <s>
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--file" ]; then printf '%s\n' "${2##*/}" >> "$DB_STUB_LOG"; fi
+  shift
+done
+exit "${DB_STUB_EXIT:-0}"
+STUB
+  chmod +x "$stubbin/npx"
+
+  mkdir -p "$TMP/db-dnr/sql"
+  cat > "$TMP/db-dnr/schema.prisma" <<'PRISMA'
+generator client { provider = "prisma-client-js" }
+PRISMA
+  printf 'SELECT 1;\n' > "$TMP/db-dnr/sql/001-create.sql"
+  printf 'DROP TABLE x;\n' > "$TMP/db-dnr/sql/002-DO-NOT-RUN-drop.sql"
+  printf 'DROP TABLE y;\n' > "$TMP/db-dnr/sql/003-do-not-run-lower.sql"
+  printf 'DROP TABLE z;\n' > "$TMP/db-dnr/sql/004-Do-Not-Run-mixed.sql"
+  # Control: the marker in the CONTENT, not the name, does not skip.
+  printf -- '-- DO-NOT-RUN appears only in this comment\nSELECT 1;\n' > "$TMP/db-dnr/sql/005-after.sql"
+
+  local dnr_log="$TMP/db-dnr/stub.log" dnr_out dnr_rc
+  : > "$dnr_log"
+  set +e
+  dnr_out="$(cd "$TMP/db-dnr" && PATH="$stubbin:$PATH" DB_STUB_LOG="$dnr_log" "$CLI" db-apply-sql ./schema.prisma ./sql 2>&1)"
+  dnr_rc=$?
+  set -e
+  assert_exit "DO-NOT-RUN mix: exit 0" "0" "$dnr_rc"
+
+  local dnr_applied
+  dnr_applied="$(tr '\n' ' ' < "$dnr_log")"
+  if [ "$dnr_applied" = "001-create.sql 005-after.sql " ]; then
+    printf '  PASS  DO-NOT-RUN mix: only 001 and 005 reach prisma db execute\n'
+    PASS=$((PASS + 1))
+  else
+    printf '  FAIL  DO-NOT-RUN mix: prisma db execute ran [%s], want [001-create.sql 005-after.sql ]\n' "$dnr_applied"
+    FAIL=$((FAIL + 1))
+  fi
+
+  local dnr_skiplines
+  dnr_skiplines="$(printf '%s\n' "$dnr_out" | grep -c '^SKIPPED .*DO-NOT-RUN in the name' || true)"
+  if [ "$dnr_skiplines" = "3" ] \
+     && printf '%s\n' "$dnr_out" | grep -q '^SKIPPED ./sql/002-DO-NOT-RUN-drop.sql ' \
+     && printf '%s\n' "$dnr_out" | grep -q '^SKIPPED ./sql/003-do-not-run-lower.sql ' \
+     && printf '%s\n' "$dnr_out" | grep -q '^SKIPPED ./sql/004-Do-Not-Run-mixed.sql '; then
+    printf '  PASS  DO-NOT-RUN mix: one SKIPPED line per staged file, any case (3)\n'
+    PASS=$((PASS + 1))
+  else
+    printf '  FAIL  DO-NOT-RUN mix: want 3 SKIPPED lines naming 002/003/004, got %s; output: %s\n' "$dnr_skiplines" "$dnr_out"
+    FAIL=$((FAIL + 1))
+  fi
+
+  if printf '%s\n' "$dnr_out" | grep -qx 'OK: applied 2 file(s) from ./sql; skipped 3 DO-NOT-RUN file(s).' \
+     && ! printf '%s\n' "$dnr_out" | grep -q 'Applying ./sql/00[234]'; then
+    printf '  PASS  DO-NOT-RUN mix: summary counts applied 2 and skipped 3 apart\n'
+    PASS=$((PASS + 1))
+  else
+    printf '  FAIL  DO-NOT-RUN mix: summary wrong; output: %s\n' "$dnr_out"
+    FAIL=$((FAIL + 1))
+  fi
+
+  # 13c. A folder of only staged files applies nothing and says so.
+  mkdir -p "$TMP/db-dnr-only/sql"
+  cp "$TMP/db-dnr/schema.prisma" "$TMP/db-dnr-only/schema.prisma"
+  printf 'DROP TABLE x;\n' > "$TMP/db-dnr-only/sql/060-DO-NOT-RUN-drop.sql"
+  local only_log="$TMP/db-dnr-only/stub.log" only_out
+  : > "$only_log"
+  only_out="$(cd "$TMP/db-dnr-only" && PATH="$stubbin:$PATH" DB_STUB_LOG="$only_log" "$CLI" db-apply-sql ./schema.prisma ./sql 2>&1 || true)"
+  if [ ! -s "$only_log" ] && printf '%s\n' "$only_out" | grep -qx 'OK: applied 0 file(s) from ./sql; skipped 1 DO-NOT-RUN file(s).'; then
+    printf '  PASS  only DO-NOT-RUN files: nothing executed, applied 0 / skipped 1\n'
+    PASS=$((PASS + 1))
+  else
+    printf '  FAIL  only DO-NOT-RUN files: executed [%s]; output: %s\n' "$(tr '\n' ' ' < "$only_log")" "$only_out"
+    FAIL=$((FAIL + 1))
+  fi
+
+  # 13d. Fail-fast still holds with the skip in place: a failing execute stops
+  # the loop with a non-zero exit and runs nothing after it.
+  local ff_log="$TMP/db-dnr/stub-ff.log"
+  : > "$ff_log"
+  assert_exit "DO-NOT-RUN mix: execute failure still fails fast" "1" \
+    "$(cd "$TMP/db-dnr" && PATH="$stubbin:$PATH" DB_STUB_LOG="$ff_log" DB_STUB_EXIT=1 "$CLI" db-apply-sql ./schema.prisma ./sql >/dev/null 2>&1; echo $?)"
+  if [ "$(tr '\n' ' ' < "$ff_log")" = "001-create.sql " ]; then
+    printf '  PASS  fail-fast: stopped after the first failing file\n'
+    PASS=$((PASS + 1))
+  else
+    printf '  FAIL  fail-fast: ran [%s] after a failure\n' "$(tr '\n' ' ' < "$ff_log")"
     FAIL=$((FAIL + 1))
   fi
 
