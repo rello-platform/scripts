@@ -15,6 +15,15 @@
 #
 # Behavior:
 #   - Iterates prisma/sql/*.sql in glob order (filename-sorted in practice).
+#   - Never applies a file whose NAME contains DO-NOT-RUN (any case). Such a
+#     file is a staged, Kelly/KA-gated statement (a drop, a one-time write)
+#     that sits beside the idempotent DDL; the bulk re-apply every seat runs
+#     after `prisma db push` must not run it. Each skipped file prints one
+#     SKIPPED line and is counted apart from the applied ones, so the summary
+#     never says "applied" for a file that was not. A staged file is applied
+#     by hand, one file, on its own go. (Platform KA 3492, 2026-12-11; PFP's
+#     060 drop of six agent_settings columns ran on a test branch through
+#     this script on 2026-11-16.)
 #   - Fail-fast: any non-zero exit from `prisma db execute` aborts the
 #     loop immediately and exits non-zero. No silent "continue past
 #     failure" mode — that's the drift PA-049 closed.
@@ -47,9 +56,21 @@ if [ "${#files[@]}" -eq 0 ]; then
   exit 0
 fi
 
+applied=0
+skipped=0
 for f in "${files[@]}"; do
+  # bash 3.2 (macOS) has no ${var,,}: lower-case the basename with tr.
+  name_lc="$(printf '%s' "${f##*/}" | tr '[:upper:]' '[:lower:]')"
+  case "$name_lc" in
+    *do-not-run*)
+      printf 'SKIPPED %s — DO-NOT-RUN in the name: a staged file, never bulk-applied (apply it alone, on its own go).\n' "$f"
+      skipped=$((skipped + 1))
+      continue
+      ;;
+  esac
   printf 'Applying %s...\n' "$f"
   npx prisma db execute --file "$f" --schema "$SCHEMA"
+  applied=$((applied + 1))
 done
 
-printf 'OK: applied %d file(s) from %s.\n' "${#files[@]}" "$SQL_DIR"
+printf 'OK: applied %d file(s) from %s; skipped %d DO-NOT-RUN file(s).\n' "$applied" "$SQL_DIR" "$skipped"
