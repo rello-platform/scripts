@@ -187,11 +187,18 @@ function main() {
     process.exit(1);
   }
 
+  // ⚑ THE OBJECT, NOT ITS NAMESAKE (GD-8282). Both halves read `localSha`, the
+  // object git says it is pushing. The remote name is not proof of it: with
+  // `git push origin release:refs/tags/v2.0.0` a local v2.0.0 can be another
+  // commit, and reading that one approved a release nobody had checked. The tag
+  // name still chooses the baseline, and is what the messages say.
+  const said = (text, { tag, localSha }) => text.replaceAll(localSha, tag);
+
   let failed = 0;
-  for (const { tag } of tags) {
+  for (const { tag, localSha } of tags) {
     process.stdout.write(`[tag-dist-gate] verifying committed dist/ at ${tag} …\n`);
 
-    const res = spawnSync(process.execPath, [CHECKER, "--root", root, "--ref", tag, "--json"], {
+    const res = spawnSync(process.execPath, [CHECKER, "--root", root, "--ref", localSha, "--json"], {
       encoding: "utf8",
     });
 
@@ -230,7 +237,7 @@ function main() {
     } else {
       process.stderr.write(
         `\n[tag-dist-gate] ✗ ${tag} — UNVERIFIED${reason ? ` (${reason})` : ""}. NOT the same as fine.\n` +
-          `  ${(report?.message ?? res.stderr ?? "").trim().split("\n").slice(0, 6).join("\n  ")}\n` +
+          `  ${said(report?.message ?? res.stderr ?? "", { tag, localSha }).trim().split("\n").slice(0, 6).join("\n  ")}\n` +
           `\n  A tag whose dist/ cannot be verified is exactly as unsafe to publish as one\n` +
           `  known to be stale. If this package legitimately has no build step or no\n` +
           `  committed dist/, declare it in ${EXEMPT_FILE} as:\n` +
@@ -248,7 +255,7 @@ function main() {
   // passed the dist check honestly — both trees were internally correct, and
   // the file deciding which of them a consumer resolves had gone stale
   // underneath. Two questions, two checks.
-  for (const { tag } of tags) {
+  for (const { tag, localSha } of tags) {
     const baseline = priorVersionTag(root, tag);
 
     // ⚑ THE INERT-GATE TRAP. At pre-push the tag being pushed ALREADY EXISTS
@@ -269,7 +276,8 @@ function main() {
     process.stdout.write(`[tag-dist-gate] verifying manifest at ${tag} vs ${baseline} …\n`);
     const mres = spawnSync(
       process.execPath,
-      [MANIFEST_CHECKER, "--root", root, "--against", baseline, "--json"],
+      // --ref: the manifest OF the object being pushed, not the checkout's (unit 5284).
+      [MANIFEST_CHECKER, "--root", root, "--ref", localSha, "--against", baseline, "--json"],
       { encoding: "utf8" },
     );
 
@@ -292,7 +300,7 @@ function main() {
     process.stderr.write(
       `\n[tag-dist-gate] ✗ ${tag} — manifest ${kind} against ${baseline}.\n` +
         (mreport?.problems ?? []).map((pr) => `      ${pr.kind}: ${pr.detail}\n`).join("") +
-        (mreport?.problems?.length ? "" : `  ${(mres.stderr || "").trim().split("\n").slice(0, 6).join("\n  ")}\n`) +
+        (mreport?.problems?.length ? "" : `  ${said(mreport?.message ?? mres.stderr ?? "", { tag, localSha }).trim().split("\n").slice(0, 6).join("\n  ")}\n`) +
         `\n  A consumer resolves this manifest, not the source. The dist/ check above is\n` +
         `  green and correct — it answers a different question.\n\n`,
     );

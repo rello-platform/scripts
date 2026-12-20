@@ -468,6 +468,19 @@ disappears.
 later is widening. A check that read absence as regression would fail five repos
 on day one and be switched off inside a week.
 
+**What "current" is.** Run by hand, the checker reads the work tree's
+`package.json` and files. `--ref <ref>` reads them AT that ref instead: its
+`package.json` from `git show <ref>:package.json`, its targets from `<ref>`'s own
+files (exported with `git archive`, as `check-dist-fresh --ref` does).
+`tag-dist-gate` passes the object being pushed as `--ref` (v0.22.0, unit 5284),
+taken from git's pre-push line and not from the remote tag's name, which a
+refspec can point at another commit. At a ref the tarball is listed with
+`npm pack --ignore-scripts`, and a listing that can't be made is exit 2
+(`pack-failed`), never a pass. Before v0.22.0 the gate said "verifying manifest
+at <tag>" and read the checkout, so a good tag was refused from a checkout
+behind it (permissions v0.80.0 from a checkout at 0.77.0, 2026-12-19) and a
+regressed tag would have passed from a checkout ahead of it.
+
 ## `check-explicit-apikey` — who relies on the implicit `RELLO_API_KEY`
 
 **Measured 2026-09-04 across the 15 canonical consumer repos: 0 of 10 package
