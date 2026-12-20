@@ -77,7 +77,8 @@
  *                 work tree: its package.json comes from `git show <ref>:package.json`
  *                 and its targets are looked for in <ref>'s own files (exported with
  *                 `git archive`, as check-dist-fresh does). tag-dist-gate passes the
- *                 tag here. Without it, the work tree is read, as before.
+ *                 object being pushed here. A tarball listing that can't be made is
+ *                 exit 2 (pack-failed). Without it, the work tree is read, as before.
  *
  * ⚑ WHY --ref EXISTS (unit 5284, 2026-12-19). tag-dist-gate said "verifying
  * manifest at <tag>" and then read the CHECKOUT's package.json. permissions
@@ -85,7 +86,7 @@
  * same mistake passes a regressed tag from a checkout that is ahead of it.
  */
 
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -318,6 +319,51 @@ function git(root, args) {
   return execFileSync("git", args, { cwd: root, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
 }
 
+/** The command `run` is waiting for, so a signal can stop it before cleaning up. */
+let running = null;
+
+/**
+ * Run a command without blocking the event loop (a blocked one can't act on a
+ * signal). Resolves to { status, stdout: Buffer, stderr: string }; never rejects:
+ * a command that can't start, or is killed, has status null.
+ */
+function run(cmd, args, { cwd, input } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, { cwd, stdio: ["pipe", "pipe", "pipe"] });
+    running = child;
+    const out = [];
+    const err = [];
+    child.stdout.on("data", (d) => out.push(d));
+    child.stderr.on("data", (d) => err.push(d));
+    const done = (status, extra = "") => {
+      running = null;
+      resolve({ status, stdout: Buffer.concat(out), stderr: Buffer.concat(err).toString("utf8") + extra });
+    };
+    child.on("error", (e) => done(null, e.message));
+    child.on("close", (code) => done(code));
+    // A command that exits without reading its input (EPIPE) answers by its status.
+    child.stdin.on("error", () => {});
+    child.stdin.end(input);
+  });
+}
+
+/**
+ * Remove `dir` on every way out, SIGINT and SIGTERM included (exit 130 / 143).
+ * Node runs no "exit" listener when a signal kills it, so each is turned into an
+ * exit. The running command is stopped first: it could still be writing there.
+ */
+function removeOnExit(dir) {
+  process.on("exit", () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  for (const signal of ["SIGINT", "SIGTERM"]) {
+    process.on(signal, () => {
+      const leave = () => process.exit(128 + os.constants.signals[signal]);
+      // kill() is false when there is nothing left to stop: no "exit" would come.
+      if (!running?.kill("SIGKILL")) return leave();
+      running.once("exit", leave);
+    });
+  }
+}
+
 /** Newest v* tag by semver, or null. */
 export function newestVersionTag(tags) {
   const parsed = tags
@@ -331,7 +377,7 @@ export function newestVersionTag(tags) {
   return parsed[0].tag;
 }
 
-function main() {
+async function main() {
   const argv = process.argv.slice(2);
   let root = ".";
   let against = null;
@@ -383,20 +429,14 @@ function main() {
     }
     // The ref's own files, for the target checks below. Removed on every exit.
     tree = fs.mkdtempSync(path.join(os.tmpdir(), "manifest-ref-"));
-    const exported = tree;
-    process.on("exit", () => fs.rmSync(exported, { recursive: true, force: true }));
-    let tar;
-    try {
-      tar = execFileSync("git", ["archive", "--format=tar", `${currentRef}^{commit}`], {
-        cwd: abs,
-        maxBuffer: 512 * 1024 * 1024,
-      });
-    } catch (err) {
-      fail(`UNVERIFIED: could not export ${currentRef}: ${err.message.split("\n")[0]}`, "export-failed");
+    removeOnExit(tree);
+    const tar = await run("git", ["archive", "--format=tar", `${currentRef}^{commit}`], { cwd: abs });
+    if (tar.status !== 0) {
+      fail(`UNVERIFIED: could not export ${currentRef}: ${tar.stderr.trim()}`, "export-failed");
     }
-    const x = spawnSync("tar", ["-x", "-C", tree], { input: tar });
+    const x = await run("tar", ["-x", "-C", tree], { input: tar.stdout });
     if (x.status !== 0) {
-      fail(`UNVERIFIED: could not unpack ${currentRef}: ${String(x.stderr || x.error || "").trim()}`, "export-failed");
+      fail(`UNVERIFIED: could not unpack ${currentRef}: ${x.stderr.trim()}`, "export-failed");
     }
   } else {
     const pkgPath = path.join(abs, "package.json");
@@ -480,20 +520,37 @@ function main() {
   // (b) is only askable when npm can tell us, and only meaningful for a package
   // that is actually published. A failure to run npm pack is UNVERIFIED for that
   // half — never a pass — but it must not mask the (a) result already computed.
+  //
+  // At a ref the listing runs with --ignore-scripts: a prepack may need what only
+  // a checkout has, and the files a script would build are either committed (the
+  // dist/ gate compares them) or already target-missing. A listing that still
+  // can't be made is exit 2 below (GD-8283); the work tree path is as it was.
   let packedProblems = [];
+  let packUnverified = false;
   let packVerdict = "skipped: private or unpublishable";
   if (current.private !== true) {
     try {
-      const out = execFileSync("npm", ["pack", "--dry-run", "--json"], {
-        cwd: tree,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-        maxBuffer: 32 * 1024 * 1024,
-      });
+      let out;
+      if (currentRef !== null) {
+        const r = await run("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: tree });
+        if (r.status !== 0) {
+          const lines = r.stderr.trim().split("\n");
+          throw new Error(lines.find((l) => /^npm (error|ERR!)/.test(l)) || lines[0] || `npm exited ${r.status}`);
+        }
+        out = r.stdout.toString("utf8");
+      } else {
+        out = execFileSync("npm", ["pack", "--dry-run", "--json"], {
+          cwd: tree,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+          maxBuffer: 32 * 1024 * 1024,
+        });
+      }
       const parsed = JSON.parse(out);
       const files = (parsed?.[0]?.files ?? []).map((f) => f.path);
       if (files.length === 0) {
         packVerdict = "UNVERIFIED: npm pack reported no files";
+        packUnverified = true;
       } else {
         packVerdict = `${files.length} files in the tarball`;
         // Only targets that EXIST can be "present but unpublished". Running
@@ -509,7 +566,14 @@ function main() {
       }
     } catch (err) {
       packVerdict = `UNVERIFIED: npm pack failed (${err instanceof Error ? err.message.split("\n")[0] : String(err)})`;
+      packUnverified = true;
     }
+  }
+
+  // A problem already found is reported as one (exit 1); with none, a tarball
+  // nobody could list is not a pass.
+  if (currentRef !== null && packUnverified && problems.length === 0) {
+    fail(`${packVerdict} at ${currentRef}`, "pack-failed");
   }
 
   const ok = problems.length === 0;
@@ -521,7 +585,7 @@ function main() {
         {
           package: current.name ?? null,
           baselineRef: ref,
-          currentRef: currentRef ?? "work tree",
+          ...(currentRef !== null && { currentRef }),
           baselineVersion: baseline.version,
           currentVersion: current.version,
           verdict: ok ? "OK" : "REGRESSION",

@@ -1399,6 +1399,185 @@ SQL
   assert_exit "manifest: --ref v0.80.0 from a checkout at 0.77.0 — exit 0" "0" "$(run_in_fixture "$TMP/tdg-behind" check-manifest-regression --ref v0.80.0 --against v0.79.0)"
   assert_exit "manifest: --ref of a regressed tag from a checkout at 0.81.0 — exit 1" "1" "$(run_in_fixture "$TMP/tdg-ahead" check-manifest-regression --ref v0.80.0 --against v0.79.0)"
 
+  # ── the HOLD round (AUDIT 470, unit 5398) ─────────────────────────────────
+  # These go through a REAL `git push`: git itself writes the pre-push stdin, so
+  # the object it names is git's and not this harness's idea of it.
+  tdg_hook() { # <dir>: a bare remote, and the gate as the repo's own pre-push hook
+    git init -q --bare "$1.git"
+    ( cd "$1" && git remote add origin "$1.git" && mkdir -p .git/hooks \
+        && printf '#!/bin/sh\nexec "%s" tag-dist-gate\n' "$CLI" > .git/hooks/pre-push \
+        && chmod +x .git/hooks/pre-push && git config core.hooksPath .git/hooks )
+  }
+  tdg_real_push() { # <dir> <refspec> -> "<push exit> <is v2.0.0 on the remote>"; output in <dir>.out
+    local rc=0 landed=absent
+    ( cd "$1" && git push origin "$2" ) > "$1.out" 2>&1 || rc=$?
+    if git -C "$1.git" rev-parse -q --verify refs/tags/v2.0.0 >/dev/null; then landed=landed; fi
+    echo "$rc $landed"
+  }
+
+  # G7. GD-8282. `git push origin refs/tags/release:refs/tags/v2.0.0`: the object
+  # pushed is `release` (0.9.0), while a LOCAL v2.0.0 holds a good 2.0.0. Reading
+  # the destination's local namesake approved the 0.9.0.
+  tdg_init "$TMP/tdg-remap"
+  tdg_commit "$TMP/tdg-remap" 1.0.0 v1.0.0
+  tdg_commit "$TMP/tdg-remap" 2.0.0 v2.0.0
+  tdg_commit "$TMP/tdg-remap" 0.9.0 ""
+  ( cd "$TMP/tdg-remap" && git -c user.email=t@t -c user.name=t tag -a -m release release )
+  tdg_hook "$TMP/tdg-remap"
+  assert_exit "tag-dist-gate: a 0.9.0 object pushed as v2.0.0, local v2.0.0 good — refused" "1 absent" \
+    "$(tdg_real_push "$TMP/tdg-remap" refs/tags/release:refs/tags/v2.0.0)"
+  assert_exit "tag-dist-gate: …and the refusal names the version it read" "1" \
+    "$(grep -c 'version went BACKWARDS: 1.0.0 -> 0.9.0' "$TMP/tdg-remap.out" || true)"
+
+  # G8. The other way round: the pushed object (annotated) is good, the local
+  # v2.0.0 is the bad one. The baseline still comes from the destination's version.
+  tdg_init "$TMP/tdg-remap-good"
+  tdg_commit "$TMP/tdg-remap-good" 1.0.0 v1.0.0
+  tdg_commit "$TMP/tdg-remap-good" 0.9.0 v2.0.0
+  tdg_commit "$TMP/tdg-remap-good" 2.0.0 ""
+  ( cd "$TMP/tdg-remap-good" && git -c user.email=t@t -c user.name=t tag -a -m release release )
+  tdg_hook "$TMP/tdg-remap-good"
+  assert_exit "tag-dist-gate: a good 2.0.0 object pushed as v2.0.0, local v2.0.0 regressed — passes" "0 landed" \
+    "$(tdg_real_push "$TMP/tdg-remap-good" refs/tags/release:refs/tags/v2.0.0)"
+
+  # G9. The dist half has the same gap: `release` ships a stale dist/, the local
+  # v2.0.0 a fresh one. No dependencies, so the install needs no network.
+  mkdir -p "$TMP/tdg-dist/src" "$TMP/tdg-dist/dist"
+  ( cd "$TMP/tdg-dist" && git init -q && echo 'module.exports=1' > src/a.js )
+  tdg_dist_commit() { # <version> <dist content> <tag>
+    printf '{"name":"f","version":"%s","main":"./dist/a.js","scripts":{"compile":"mkdir -p dist && cp src/a.js dist/a.js"}}\n' "$1" > "$TMP/tdg-dist/package.json"
+    echo "$2" > "$TMP/tdg-dist/dist/a.js"
+    ( cd "$TMP/tdg-dist" && git add -A && git -c user.email=t@t -c user.name=t commit -qm "v$1" && git tag "$3" )
+  }
+  tdg_dist_commit 1.0.0 'module.exports=1' v1.0.0
+  tdg_dist_commit 2.0.0 'module.exports=1' v2.0.0
+  tdg_dist_commit 2.0.0 'module.exports=0' release
+  tdg_hook "$TMP/tdg-dist"
+  assert_exit "tag-dist-gate: a stale dist/ pushed as v2.0.0, local v2.0.0 fresh — refused" "1 absent" \
+    "$(tdg_real_push "$TMP/tdg-dist" refs/tags/release:refs/tags/v2.0.0)"
+  assert_exit "tag-dist-gate: …as STALE" "1" "$(grep -c 'v2.0.0 — STALE dist/' "$TMP/tdg-dist.out" || true)"
+  assert_exit "tag-dist-gate: the fresh local v2.0.0 itself — passes" "0 landed" \
+    "$(tdg_real_push "$TMP/tdg-dist" refs/tags/v2.0.0)"
+
+  # G10. GD-8283. `files` leaves ./b.js out of the tarball, and the tag's prepack
+  # runs a helper that only the checkout has. `npm pack` failed in the tag's own
+  # files and the gate approved the export it had not checked.
+  tdg_init "$TMP/tdg-prepack"
+  tdg_commit "$TMP/tdg-prepack" 1.0.0 v1.0.0
+  echo 'module.exports={}' > "$TMP/tdg-prepack/b.js"
+  tdg_commit "$TMP/tdg-prepack" 2.0.0 v2.0.0 '{".":"./a.js","./b":"./b.js"},"files":["a.js"],"scripts":{"prepack":"node local-build.js"}'
+  touch "$TMP/tdg-prepack/local-build.js"
+  tdg_hook "$TMP/tdg-prepack"
+  assert_exit "tag-dist-gate: an unpublished export behind a prepack that can't run at the tag — refused" "1 absent" \
+    "$(tdg_real_push "$TMP/tdg-prepack" refs/tags/v2.0.0)"
+  assert_exit "tag-dist-gate: …as target-not-published" "1" "$(grep -c 'target-not-published' "$TMP/tdg-prepack.out" || true)"
+
+  # G11. The same prepack with every export published: a good tag, must pass.
+  tdg_init "$TMP/tdg-prepack-ok"
+  tdg_commit "$TMP/tdg-prepack-ok" 1.0.0 v1.0.0
+  tdg_commit "$TMP/tdg-prepack-ok" 2.0.0 v2.0.0 '{".":"./a.js"},"files":["a.js"],"scripts":{"prepack":"node local-build.js"}'
+  tdg_hook "$TMP/tdg-prepack-ok"
+  assert_exit "tag-dist-gate: a good tag whose prepack can't run at the tag — passes" "0 landed" \
+    "$(tdg_real_push "$TMP/tdg-prepack-ok" refs/tags/v2.0.0)"
+
+  # G12. A listing npm can't make (no name: npm's own refusal, no stub) is
+  # UNVERIFIED at a ref, and the gate says so.
+  tdg_init "$TMP/tdg-nopack"
+  tdg_commit "$TMP/tdg-nopack" 1.0.0 v1.0.0
+  printf '{"version":"2.0.0","main":"./a.js"}\n' > "$TMP/tdg-nopack/package.json"
+  ( cd "$TMP/tdg-nopack" && git add -A && git -c user.email=t@t -c user.name=t commit -qm nameless && git tag v2.0.0 && git checkout -q v1.0.0 )
+  tdg_hook "$TMP/tdg-nopack"
+  assert_exit "manifest: --ref whose npm pack listing fails — exit 2" "2" "$(run_in_fixture "$TMP/tdg-nopack" check-manifest-regression --ref v2.0.0 --against v1.0.0)"
+  assert_exit "tag-dist-gate: …and the gate refuses the tag" "1 absent" "$(tdg_real_push "$TMP/tdg-nopack" refs/tags/v2.0.0)"
+  assert_exit "tag-dist-gate: …and prints why" "1" "$(grep -c 'UNVERIFIED: npm pack' "$TMP/tdg-nopack.out" || true)"
+  # An empty listing is not a listing.
+  mkdir -p "$TMP/tdg-stub-empty"
+  printf '#!/bin/sh\necho "[]"\n' > "$TMP/tdg-stub-empty/npm"; chmod +x "$TMP/tdg-stub-empty/npm"
+  assert_exit "manifest: --ref whose npm pack lists no files — exit 2" "2" \
+    "$(PATH="$TMP/tdg-stub-empty:$PATH" run_in_fixture "$TMP/tdg-behind" check-manifest-regression --ref v0.80.0 --against v0.79.0)"
+  # A problem already found is still reported as one: exit 1, not 2.
+  assert_exit "manifest: --ref regressed AND unlistable — exit 1" "1" \
+    "$(PATH="$TMP/tdg-stub-empty:$PATH" run_in_fixture "$TMP/tdg-ahead" check-manifest-regression --ref v0.80.0 --against v0.79.0)"
+
+  # G13. GD-8284. Without --ref the JSON is v0.21.0's, byte for byte (the two
+  # literals below were printed by v0.21.0). With --ref it names the ref.
+  tdg_init "$TMP/tdg-json"
+  tdg_commit "$TMP/tdg-json" 1.0.0 v1.0.0
+  tdg_commit "$TMP/tdg-json" 2.0.0 v2.0.0
+  cat > "$TMP/json-ok" <<'JSON'
+{
+  "package": "f",
+  "baselineRef": "v1.0.0",
+  "baselineVersion": "1.0.0",
+  "currentVersion": "2.0.0",
+  "verdict": "OK",
+  "packVerdict": "3 files in the tarball",
+  "targetsChecked": 1,
+  "problems": []
+}
+JSON
+  cat > "$TMP/json-bad" <<'JSON'
+{
+  "package": "f",
+  "baselineRef": "v1.0.0",
+  "baselineVersion": "1.0.0",
+  "currentVersion": "0.9.0",
+  "verdict": "REGRESSION",
+  "packVerdict": "3 files in the tarball",
+  "targetsChecked": 1,
+  "problems": [
+    {
+      "kind": "version-decrease",
+      "detail": "version went BACKWARDS: 1.0.0 -> 0.9.0"
+    }
+  ]
+}
+JSON
+  tdg_json_same() { # <expected file> <args…> -> same | differs
+    local want="$1"; shift
+    ( cd "$TMP/tdg-json" && "$CLI" check-manifest-regression --against v1.0.0 --json "$@" 2>/dev/null || true ) > "$TMP/json-got"
+    if cmp -s "$want" "$TMP/json-got"; then echo same; else echo differs; fi
+  }
+  assert_exit "manifest: no --ref, JSON byte-identical to v0.21.0 (OK)" "same" "$(tdg_json_same "$TMP/json-ok")"
+  assert_exit "manifest: --ref names the ref in the JSON" "1" \
+    "$( cd "$TMP/tdg-json" && "$CLI" check-manifest-regression --against v1.0.0 --ref v2.0.0 --json | grep -c '"currentRef": "v2.0.0"' || true)"
+  printf '{"name":"f","version":"0.9.0","main":"./a.js"}\n' > "$TMP/tdg-json/package.json"
+  assert_exit "manifest: no --ref, JSON byte-identical to v0.21.0 (REGRESSION)" "same" "$(tdg_json_same "$TMP/json-bad")"
+
+  # G14. GD-8285. A signal while the ref is being unpacked, or listed, leaves no
+  # manifest-ref-* behind, and the exit code is the signal's (130 / 143). The
+  # stub says it has started, then outlives the signal; node sends it, because a
+  # background job of this shell would have SIGINT ignored.
+  cat > "$TMP/tdg-signal.mjs" <<'JS'
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+const [checker, cwd, stubDir, tmp, signal] = process.argv.slice(2);
+fs.mkdirSync(tmp, { recursive: true });
+const ready = `${tmp}/ready`;
+const p = spawn(process.execPath, [checker, "--ref", "v0.80.0", "--against", "v0.79.0"], {
+  cwd, stdio: "ignore", env: { ...process.env, TMPDIR: tmp, PATH: `${stubDir}:${process.env.PATH}`, READY: ready },
+});
+let started = false;
+const poll = setInterval(() => {
+  if (!fs.existsSync(ready)) return;
+  started = true; clearInterval(poll); p.kill(signal);
+}, 10);
+const giveUp = setTimeout(() => p.kill("SIGKILL"), 30000);
+p.on("exit", (code, sig) => {
+  clearInterval(poll); clearTimeout(giveUp);
+  const left = fs.readdirSync(tmp).filter((f) => f.startsWith("manifest-ref-")).length;
+  console.log(`${started ? "started" : "never-started"} ${sig ?? code} left=${left}`);
+});
+JS
+  for stub in tar npm; do
+    mkdir -p "$TMP/tdg-stub-$stub"
+    printf '#!/bin/sh\ntouch "$READY"\nsleep 3\nexit 1\n' > "$TMP/tdg-stub-$stub/$stub"; chmod +x "$TMP/tdg-stub-$stub/$stub"
+    for sig in SIGINT:130 SIGTERM:143; do
+      assert_exit "manifest: ${sig%:*} while $stub runs — exit ${sig#*:}, nothing left behind" "started ${sig#*:} left=0" \
+        "$(node "$TMP/tdg-signal.mjs" "$PKG_ROOT/scripts/check-manifest-regression.mjs" "$TMP/tdg-behind" "$TMP/tdg-stub-$stub" "$TMP/tdg-sig-$stub-${sig%:*}" "${sig%:*}")"
+    done
+  done
+
   # ── check-explicit-apikey (F) ─────────────────────────────────────────────
 
   # F1. No source directory — UNVERIFIED.
