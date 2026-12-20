@@ -1333,6 +1333,72 @@ SQL
   ( cd "$TMP/mr-absent" && printf '{"name":"f","version":"1.1.0","main":"./a.js","exports":{".":"./a.js"}}\n' > package.json )
   assert_exit "manifest: adding exports is widening — exit 0" "0" "$(run_in_fixture "$TMP/mr-absent" check-manifest-regression)"
 
+  # ── tag-dist-gate reads the TAG's manifest (G, unit 5284) ─────────────────
+  # The manifest half compared the CHECKOUT's package.json with the baseline tag,
+  # though it says "verifying manifest at <tag>". Measured 2026-12-19: permissions
+  # v0.80.0 (package.json 0.80.0) was refused from a checkout at 0.77.0. These
+  # cells run the gate end to end on pre-push stdin. Each fixture exempts its
+  # dist/ half by name (no build script), so the manifest half alone decides.
+  printf '\ntag-dist-gate — the manifest checked is the tag being pushed:\n'
+  tdg_commit() { # <dir> <version> <tag-or-empty> [extra exports json]
+    local d="$1" v="$2" t="$3" ex="${4:-}"
+    printf '{"name":"f","version":"%s","main":"./a.js"%s}\n' "$v" "${ex:+,\"exports\":$ex}" > "$d/package.json"
+    ( cd "$d" && git add -A && git -c user.email=t@t -c user.name=t commit -qm "v$v" && { [ -z "$t" ] || git tag "$t"; } )
+  }
+  tdg_init() { # <dir>
+    mkdir -p "$1"
+    ( cd "$1" && git init -q && printf 'module.exports={}\n' > a.js \
+        && printf 'f: fixture package, no build step and no dist/\n' > .dist-fresh-exempt )
+  }
+  tdg_push() { # <dir> <tag> -> exit code of the gate on that tag's pre-push line
+    local d="$1" t="$2" sha
+    sha="$( cd "$d" && git rev-parse "$t^{commit}" )"
+    ( cd "$d" && printf 'refs/tags/%s %s refs/tags/%s %s\n' "$t" "$sha" "$t" 0000000000000000000000000000000000000000 \
+        | "$CLI" tag-dist-gate >/dev/null 2>&1; echo $? )
+  }
+
+  # G1. The checkout BEHIND the tag: tree 0.77.0, tag v0.80.0 (0.80.0), baseline
+  # v0.79.0. A good tag; the old code refused it ("went BACKWARDS 0.79.0 -> 0.77.0").
+  tdg_init "$TMP/tdg-behind"
+  tdg_commit "$TMP/tdg-behind" 0.77.0 v0.77.0
+  tdg_commit "$TMP/tdg-behind" 0.79.0 v0.79.0
+  tdg_commit "$TMP/tdg-behind" 0.80.0 v0.80.0
+  ( cd "$TMP/tdg-behind" && git checkout -q v0.77.0 )
+  assert_exit "tag-dist-gate: checkout behind a good tag (tree 0.77.0, tag 0.80.0, baseline 0.79.0) — exit 0" "0" "$(tdg_push "$TMP/tdg-behind" v0.80.0)"
+
+  # G2. The checkout AHEAD of a regressed tag: tag v0.80.0 carries a stale
+  # package.json (0.78.0), baseline v0.79.0, tree 0.81.0. The old code passed it.
+  tdg_init "$TMP/tdg-ahead"
+  tdg_commit "$TMP/tdg-ahead" 0.79.0 v0.79.0
+  tdg_commit "$TMP/tdg-ahead" 0.78.0 v0.80.0
+  tdg_commit "$TMP/tdg-ahead" 0.81.0 ""
+  assert_exit "tag-dist-gate: checkout ahead of a regressed tag (tree 0.81.0, tag 0.78.0, baseline 0.79.0) — exit 1" "1" "$(tdg_push "$TMP/tdg-ahead" v0.80.0)"
+
+  # G3. The tag's manifest names a file only the TAG has (a new export), and the
+  # checkout is behind it: the targets are looked for in the tag's tree, not the
+  # checkout's. A good tag; must pass.
+  tdg_init "$TMP/tdg-newfile"
+  tdg_commit "$TMP/tdg-newfile" 0.79.0 v0.79.0
+  printf 'module.exports={}\n' > "$TMP/tdg-newfile/new.js"
+  tdg_commit "$TMP/tdg-newfile" 0.80.0 v0.80.0 '{".":"./a.js","./new":"./new.js"}'
+  ( cd "$TMP/tdg-newfile" && git checkout -q v0.79.0 )
+  assert_exit "tag-dist-gate: the tag's new export exists at the tag, not in the checkout — exit 0" "0" "$(tdg_push "$TMP/tdg-newfile" v0.80.0)"
+
+  # G4. The tag's manifest names a file the TAG lacks, though the checkout has it
+  # (untracked): the tag ships without it. Must refuse.
+  tdg_init "$TMP/tdg-missing"
+  tdg_commit "$TMP/tdg-missing" 0.79.0 v0.79.0
+  tdg_commit "$TMP/tdg-missing" 0.80.0 v0.80.0 '{".":"./a.js","./gone":"./gone.js"}'
+  printf 'module.exports={}\n' > "$TMP/tdg-missing/gone.js"
+  assert_exit "tag-dist-gate: the tag's export is missing at the tag, present only in the checkout — exit 1" "1" "$(tdg_push "$TMP/tdg-missing" v0.80.0)"
+
+  # G5. The checker's --ref: a ref that does not exist is UNVERIFIED, never a pass.
+  assert_exit "manifest: --ref that does not exist — exit 2" "2" "$(run_in_fixture "$TMP/tdg-behind" check-manifest-regression --ref v9.9.9 --against v0.79.0)"
+
+  # G6. The checker's --ref, by itself: the tag is read, the checkout is not.
+  assert_exit "manifest: --ref v0.80.0 from a checkout at 0.77.0 — exit 0" "0" "$(run_in_fixture "$TMP/tdg-behind" check-manifest-regression --ref v0.80.0 --against v0.79.0)"
+  assert_exit "manifest: --ref of a regressed tag from a checkout at 0.81.0 — exit 1" "1" "$(run_in_fixture "$TMP/tdg-ahead" check-manifest-regression --ref v0.80.0 --against v0.79.0)"
+
   # ── check-explicit-apikey (F) ─────────────────────────────────────────────
 
   # F1. No source directory — UNVERIFIED.

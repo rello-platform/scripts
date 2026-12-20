@@ -4,6 +4,15 @@ Versions before 0.19.0 are recorded in their tag messages and commit subjects
 (`git log --format='%h %s' v0.4.0..v0.18.0`); this file starts with the first
 fix pass whose defects were catalogued by ledger id.
 
+## v0.22.0 — 2026-12-20 — `tag-dist-gate` checks the manifest of the TAG being pushed (unit 5284)
+
+`check-manifest-regression` and `tag-dist-gate` only. The dist/ half of the gate, its messages and its exit codes are unchanged.
+
+- **The manifest half read the checkout, not the tag.** `tag-dist-gate` printed "verifying manifest at <tag> vs <baseline>" and ran the checker with only `--root <cwd> --against <baseline>`; the checker took "current" from the work tree's `package.json` (and looked for its targets in the work tree). On 2026-12-19 permissions v0.80.0 (`git show v0.80.0:package.json` = 0.80.0) was refused from `~/permissions` at 0.77.0: "version went BACKWARDS: 0.79.0 -> 0.77.0". The same mistake passes a regressed tag pushed from a checkout ahead of it (OPS `DISCOVERED-tag-dist-gate-manifest-reads-working-tree-not-tag-261219`).
+- `check-manifest-regression --ref <ref>`: "current" is `<ref>`'s `package.json`, and the value checks (targets exist; targets are in the `npm pack` tarball) run on `<ref>`'s own files, exported with `git archive` into a temp dir removed on exit (the way `check-dist-fresh --ref` reads a ref). A ref that does not exist, has no `package.json`, or cannot be exported is UNVERIFIED (exit 2), never a pass. Without `--ref`, nothing changes. The JSON report adds `currentRef`.
+- `tag-dist-gate` passes the tag as `--ref`; the baseline is unchanged (the newest `v*` tag strictly below it).
+- Tests G1–G6 drive the gate on pre-push stdin in temp repos, the dist half exempted by name so the manifest half decides: checkout behind a good tag (tree 0.77.0, tag 0.80.0, baseline 0.79.0) passes; checkout ahead of a regressed tag (tree 0.81.0, tag 0.78.0, baseline 0.79.0) refuses; a new export present only at the tag passes; an export missing at the tag but present in the checkout refuses; `--ref` alone, both ways, and a missing ref is exit 2. On v0.21.0 five of the seven fail.
+
 ## v0.21.0 — 2026-12-11 — `db-apply-sql` never runs a `DO-NOT-RUN` file (Platform KA 3492)
 
 `db-apply-sql` only.

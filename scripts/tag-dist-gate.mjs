@@ -269,7 +269,8 @@ function main() {
     process.stdout.write(`[tag-dist-gate] verifying manifest at ${tag} vs ${baseline} …\n`);
     const mres = spawnSync(
       process.execPath,
-      [MANIFEST_CHECKER, "--root", root, "--against", baseline, "--json"],
+      // --ref: the manifest AT the tag being pushed, not the checkout's (unit 5284).
+      [MANIFEST_CHECKER, "--root", root, "--ref", tag, "--against", baseline, "--json"],
       { encoding: "utf8" },
     );
 

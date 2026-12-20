@@ -71,11 +71,23 @@
  *   2  UNVERIFIED  the question could not be answered — never a pass
  *
  * USAGE
- *   rello-scripts check-manifest-regression [--root <dir>] [--against <ref>] [--json]
+ *   rello-scripts check-manifest-regression [--root <dir>] [--against <ref>] [--ref <ref>] [--json]
+ *
+ *   --ref <ref>   check the manifest AT <ref> (a tag being pushed) instead of the
+ *                 work tree: its package.json comes from `git show <ref>:package.json`
+ *                 and its targets are looked for in <ref>'s own files (exported with
+ *                 `git archive`, as check-dist-fresh does). tag-dist-gate passes the
+ *                 tag here. Without it, the work tree is read, as before.
+ *
+ * ⚑ WHY --ref EXISTS (unit 5284, 2026-12-19). tag-dist-gate said "verifying
+ * manifest at <tag>" and then read the CHECKOUT's package.json. permissions
+ * v0.80.0 (package.json 0.80.0) was refused from a checkout at 0.77.0 — and the
+ * same mistake passes a regressed tag from a checkout that is ahead of it.
  */
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 export const EXIT_OK = 0;
@@ -323,13 +335,15 @@ function main() {
   const argv = process.argv.slice(2);
   let root = ".";
   let against = null;
+  let currentRef = null;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--root") root = argv[++i];
     else if (argv[i] === "--against") against = argv[++i];
+    else if (argv[i] === "--ref") currentRef = argv[++i];
     else if (argv[i] === "--json") JSON_MODE = true;
     else if (argv[i] === "--help" || argv[i] === "-h") {
       process.stdout.write(
-        "Usage: rello-scripts check-manifest-regression [--root <dir>] [--against <ref>] [--json]\n" +
+        "Usage: rello-scripts check-manifest-regression [--root <dir>] [--against <ref>] [--ref <ref>] [--json]\n" +
           "  0 OK  1 REGRESSION  2 UNVERIFIED (never a pass)\n",
       );
       process.exit(0);
@@ -345,14 +359,53 @@ function main() {
     fail(`UNVERIFIED: not a git work tree: ${abs}`, "not-a-git-tree");
   }
 
-  const pkgPath = path.join(abs, "package.json");
-  if (!fs.existsSync(pkgPath)) fail(`UNVERIFIED: no package.json at ${abs}`, "no-package-json");
-
+  // "Current" is the tree being checked: the work tree, or with --ref the ref's
+  // own files. Everything below reads `tree`, never `abs`, for the current side.
+  let tree = abs;
   let current;
-  try {
-    current = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
-  } catch (err) {
-    fail(`UNVERIFIED: current package.json is unparseable: ${err.message}`, "current-unparseable");
+  if (currentRef !== null) {
+    if (!currentRef) fail("UNVERIFIED: --ref needs a ref.", "bad-argument");
+    try {
+      git(abs, ["rev-parse", "--verify", "--quiet", `${currentRef}^{commit}`]);
+    } catch {
+      fail(`UNVERIFIED: ref not found: ${currentRef}`, "ref-not-found");
+    }
+    let text;
+    try {
+      text = git(abs, ["show", `${currentRef}:package.json`]);
+    } catch {
+      fail(`UNVERIFIED: no package.json at ${currentRef}`, "no-package-json");
+    }
+    try {
+      current = JSON.parse(text);
+    } catch (err) {
+      fail(`UNVERIFIED: package.json at ${currentRef} is unparseable: ${err.message}`, "current-unparseable");
+    }
+    // The ref's own files, for the target checks below. Removed on every exit.
+    tree = fs.mkdtempSync(path.join(os.tmpdir(), "manifest-ref-"));
+    const exported = tree;
+    process.on("exit", () => fs.rmSync(exported, { recursive: true, force: true }));
+    let tar;
+    try {
+      tar = execFileSync("git", ["archive", "--format=tar", `${currentRef}^{commit}`], {
+        cwd: abs,
+        maxBuffer: 512 * 1024 * 1024,
+      });
+    } catch (err) {
+      fail(`UNVERIFIED: could not export ${currentRef}: ${err.message.split("\n")[0]}`, "export-failed");
+    }
+    const x = spawnSync("tar", ["-x", "-C", tree], { input: tar });
+    if (x.status !== 0) {
+      fail(`UNVERIFIED: could not unpack ${currentRef}: ${String(x.stderr || x.error || "").trim()}`, "export-failed");
+    }
+  } else {
+    const pkgPath = path.join(abs, "package.json");
+    if (!fs.existsSync(pkgPath)) fail(`UNVERIFIED: no package.json at ${abs}`, "no-package-json");
+    try {
+      current = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+    } catch (err) {
+      fail(`UNVERIFIED: current package.json is unparseable: ${err.message}`, "current-unparseable");
+    }
   }
 
   // Baseline = the last PUBLISHED state. Consumers install tags, so a tag is
@@ -402,7 +455,7 @@ function main() {
   const targets = collectTargets(current);
 
   // Walk the tree once so pattern targets can be matched against real files.
-  const treeFiles = (function walk(dir, acc = [], base = abs) {
+  const treeFiles = (function walk(dir, acc = [], base = tree) {
     if (!fs.existsSync(dir)) return acc;
     for (const e of fs.readdirSync(dir)) {
       if (e === "node_modules" || e === ".git") continue;
@@ -412,7 +465,7 @@ function main() {
       else acc.push(path.relative(base, f));
     }
     return acc;
-  })(abs);
+  })(tree);
 
   const onDisk = targets.filter((t) => missingTargets([t], treeFiles).length === 0);
   for (const t of targets) {
@@ -432,7 +485,7 @@ function main() {
   if (current.private !== true) {
     try {
       const out = execFileSync("npm", ["pack", "--dry-run", "--json"], {
-        cwd: abs,
+        cwd: tree,
         encoding: "utf8",
         stdio: ["ignore", "pipe", "ignore"],
         maxBuffer: 32 * 1024 * 1024,
@@ -468,6 +521,7 @@ function main() {
         {
           package: current.name ?? null,
           baselineRef: ref,
+          currentRef: currentRef ?? "work tree",
           baselineVersion: baseline.version,
           currentVersion: current.version,
           verdict: ok ? "OK" : "REGRESSION",
